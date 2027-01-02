@@ -73,6 +73,18 @@ export function App() {
     setShowIntro(false);
   }, []);
 
+  // Record one privacy-preserving unique visit ping per session (Netlify Function + Blobs)
+  useEffect(() => {
+    const key = 'radiowala_visit_pinged_v1';
+    try {
+      if (sessionStorage.getItem(key)) return;
+      sessionStorage.setItem(key, '1');
+    } catch {
+      // Proceed even if sessionStorage is unavailable
+    }
+    fetch('/api/visit', { method: 'POST', keepalive: true }).catch(() => {});
+  }, []);
+
   const isPortrait = useIsPortrait();
   const activeSceneSet = isPortrait ? MOBILE_SCENES : DESKTOP_SCENES;
 

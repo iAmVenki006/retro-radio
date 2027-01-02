@@ -12,6 +12,8 @@
     "@fontsource/dm-sans": "^5.2.5",
     "@fontsource/fraunces": "^5.2.5",
     "@fontsource/ibm-plex-mono": "^5.2.5",
+    "@netlify/blobs": "^11.1.15",
+    "@netlify/functions": "^7.1.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
