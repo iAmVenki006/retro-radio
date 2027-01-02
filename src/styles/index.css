@@ -596,14 +596,68 @@ a:focus-visible {
 }
 
 .pill-title {
+  position: relative;
   margin: 0;
   font-size: 0.9rem;
   font-weight: 500;
   color: var(--ink);
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
   line-height: 1.25;
+}
+
+.pill-title-measure {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.pill-title-static {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pill-title.is-marquee {
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 4%, #000 94%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 4%, #000 94%, transparent 100%);
+}
+
+.pill-title-track {
+  display: inline-flex;
+  align-items: center;
+  width: max-content;
+  will-change: transform;
+  animation: pillTitleMarquee var(--marquee-duration, 12s) linear infinite;
+}
+
+.pill-title.is-marquee:hover .pill-title-track {
+  animation-play-state: paused;
+}
+
+.pill-title-item {
+  padding-right: 36px;
+}
+
+@keyframes pillTitleMarquee {
+  0%,
+  12% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pill-title.is-marquee {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  .pill-title-track {
+    animation: none;
+  }
 }
 
 .pill-artist {

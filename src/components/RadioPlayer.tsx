@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { Station } from '../config/stations';
 import type { PlayerStatus } from '../hooks/useYouTubePlayer';
 
@@ -55,6 +55,33 @@ export const RadioPlayer: React.FC<RadioPlayerProps> = ({
     ? `https://i.ytimg.com/vi/${status.currentVideoId}/hqdefault.jpg`
     : null;
 
+  const titleWrapRef = useRef<HTMLDivElement | null>(null);
+  const titleMeasureRef = useRef<HTMLSpanElement | null>(null);
+  const [marqueeDurationSec, setMarqueeDurationSec] = useState<number | null>(null);
+
+  useEffect(() => {
+    const wrap = titleWrapRef.current;
+    const measure = titleMeasureRef.current;
+    if (!wrap || !measure) return;
+
+    const checkOverflow = () => {
+      const overflow = measure.scrollWidth - wrap.clientWidth;
+      if (overflow > 2) {
+        // Gentle, readable speed (~28px/sec) with a minimum 9s loop
+        const totalDistance = measure.scrollWidth + 36;
+        setMarqueeDurationSec(Math.max(9, Math.round((totalDistance / 28) * 10) / 10));
+      } else {
+        setMarqueeDurationSec(null);
+      }
+    };
+
+    checkOverflow();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(checkOverflow);
+    ro.observe(wrap);
+    return () => ro.disconnect();
+  }, [title]);
+
   const handleProgressClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (status.duration <= 0) return;
     const rect = e.currentTarget.getBoundingClientRect();
@@ -91,9 +118,30 @@ export const RadioPlayer: React.FC<RadioPlayerProps> = ({
 
           {/* Clean single-line track title + artist */}
           <div className="pill-meta">
-            <p className="pill-title" title={status.currentTitle || title}>
-              {title}
-            </p>
+            <div
+              ref={titleWrapRef}
+              className={`pill-title ${marqueeDurationSec ? 'is-marquee' : ''}`}
+              title={status.currentTitle || title}
+            >
+              {/* Hidden single-line span used to measure exact natural width */}
+              <span ref={titleMeasureRef} className="pill-title-measure" aria-hidden="true">
+                {title}
+              </span>
+
+              {marqueeDurationSec ? (
+                <span
+                  className="pill-title-track"
+                  style={{ '--marquee-duration': `${marqueeDurationSec}s` } as React.CSSProperties}
+                >
+                  <span className="pill-title-item">{title}</span>
+                  <span className="pill-title-item" aria-hidden="true">
+                    {title}
+                  </span>
+                </span>
+              ) : (
+                <span className="pill-title-static">{title}</span>
+              )}
+            </div>
             <p className="pill-artist">
               {status.errorMessage ? (
                 <span className="pill-error">{status.errorMessage}</span>
