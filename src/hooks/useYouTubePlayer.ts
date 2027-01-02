@@ -10,6 +10,7 @@ interface YTPlayer {
   previousVideo: () => void;
   playVideoAt: (index: number) => void;
   seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
+  setShuffle: (shufflePlaylist: boolean) => void;
   setVolume: (volume: number) => void;
   getVolume: () => number;
   mute: () => void;
@@ -21,18 +22,34 @@ interface YTPlayer {
   getVideoData: () => { video_id?: string; title?: string; author?: string };
   getPlaylistIndex: () => number;
   getPlaylist: () => string[] | null;
-  cuePlaylist: (config: {
-    listType: 'playlist';
-    list: string;
-    index?: number;
-    startSeconds?: number;
-  }) => void;
-  loadPlaylist: (config: {
-    listType: 'playlist';
-    list: string;
-    index?: number;
-    startSeconds?: number;
-  }) => void;
+  cuePlaylist: (
+    config:
+      | {
+          listType: 'playlist';
+          list: string;
+          index?: number;
+          startSeconds?: number;
+        }
+      | {
+          playlist: string[];
+          index?: number;
+          startSeconds?: number;
+        }
+  ) => void;
+  loadPlaylist: (
+    config:
+      | {
+          listType: 'playlist';
+          list: string;
+          index?: number;
+          startSeconds?: number;
+        }
+      | {
+          playlist: string[];
+          index?: number;
+          startSeconds?: number;
+        }
+  ) => void;
   destroy: () => void;
 }
 
@@ -104,10 +121,6 @@ function loadYouTubeAPI(): Promise<YTNamespace> {
   return apiLoadPromise;
 }
 
-/**
- * iOS & iPadOS WebKit ignore programmatic setVolume() calls.
- * Detecting this lets us cleanly skip volume dips & ducking without breaking anything.
- */
 function detectIosVolumeLock(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent;
@@ -137,22 +150,32 @@ export interface PlayerStatus {
 
 interface UseYouTubePlayerOptions {
   initialPlaylistId: string;
-  onAutoSkip?: () => void;
+  initialVideoIds?: string[];
 }
 
 const MAX_CONSECUTIVE_SKIPS = 12;
 const FADE_IN_DURATION_MS = 3000;
+const INITIAL_VOLUME = 78;
+
+function pickRandomMidPoint(duration: number): number {
+  const minStart = duration * 0.12;
+  const maxStart = Math.max(minStart + 1, Math.min(duration * 0.68, duration - 35));
+  return Math.floor(minStart + Math.random() * (maxStart - minStart));
+}
 
 export function useYouTubePlayer(
   mountRef: React.RefObject<HTMLDivElement | null>,
-  { initialPlaylistId }: UseYouTubePlayerOptions
+  { initialPlaylistId, initialVideoIds }: UseYouTubePlayerOptions
 ) {
   const playerRef = useRef<YTPlayer | null>(null);
   const playlistIdRef = useRef(initialPlaylistId);
+  const videoIdsRef = useRef<string[] | null>(
+    initialVideoIds && initialVideoIds.length > 0 ? initialVideoIds : null
+  );
   const hasTunedInRef = useRef(false);
   const isPlayingRef = useRef(false);
   const radioEnabledRef = useRef(true);
-  const userVolumeRef = useRef(78);
+  const userVolumeRef = useRef(INITIAL_VOLUME);
   const supportsVolumeRef = useRef(!detectIosVolumeLock());
   const modulationRef = useRef<ModulationState>({
     dipMultiplier: 1,
@@ -167,7 +190,6 @@ export function useYouTubePlayer(
   const consecutiveErrorsRef = useRef(0);
   const pendingAutoPlayRef = useRef(false);
   const switchTimerRef = useRef<number | null>(null);
-  const playlistPollTimerRef = useRef<number | null>(null);
   const isSwitchingRef = useRef(false);
   const lastSwitchVideoIdRef = useRef<string | null>(null);
   const pendingRandomPickRef = useRef(false);
@@ -184,7 +206,7 @@ export function useYouTubePlayer(
     currentAuthor: '',
     currentTime: 0,
     duration: 0,
-    volume: 78,
+    volume: INITIAL_VOLUME,
     supportsVolumeControl: supportsVolumeRef.current,
     radioEffectsEnabled: true,
     isSweeping: false,
@@ -195,9 +217,25 @@ export function useYouTubePlayer(
 
   const applyEffectiveVolume = useCallback(() => {
     const player = playerRef.current;
-    if (!player || !supportsVolumeRef.current) return;
+    if (!player) return;
 
     const base = userVolumeRef.current;
+
+    // On iOS/iPadOS, WebKit ignores setVolume() inside YouTube iframes,
+    // so we use mute()/unMute() when VOLUME is 0.
+    if (!supportsVolumeRef.current) {
+      try {
+        if (base === 0) {
+          if (!player.isMuted()) player.mute();
+        } else {
+          if (player.isMuted()) player.unMute();
+        }
+      } catch {
+        // Ignore transient API readiness errors
+      }
+      return;
+    }
+
     const mod = radioEnabledRef.current
       ? modulationRef.current.dipMultiplier * modulationRef.current.sweepDuckMultiplier
       : 1;
@@ -205,8 +243,9 @@ export function useYouTubePlayer(
     const effective = Math.round(Math.max(0, Math.min(100, base * mod * fade)));
 
     try {
-      if (effective === 0 && base === 0) {
+      if (base === 0) {
         if (!player.isMuted()) player.mute();
+        player.setVolume(0);
       } else {
         if (player.isMuted()) player.unMute();
         player.setVolume(effective);
@@ -236,6 +275,7 @@ export function useYouTubePlayer(
         return;
       }
 
+      const safeDelay = Math.min(1200, Math.max(0, delayMs));
       fadeInMultiplierRef.current = 0;
       applyEffectiveVolume();
 
@@ -250,20 +290,21 @@ export function useYouTubePlayer(
             return;
           }
           const p = Math.min(1, (now - start) / FADE_IN_DURATION_MS);
-          // Warm ease-out so the broadcast emerges smoothly from the static
           fadeInMultiplierRef.current = Math.pow(p, 0.85);
           applyEffectiveVolume();
           if (p < 1) {
             fadeRafRef.current = requestAnimationFrame(step);
           } else {
+            fadeInMultiplierRef.current = 1;
+            applyEffectiveVolume();
             fadeRafRef.current = null;
           }
         };
         fadeRafRef.current = requestAnimationFrame(step);
       };
 
-      if (delayMs > 30) {
-        fadeDelayTimerRef.current = window.setTimeout(beginRamp, delayMs);
+      if (safeDelay > 30) {
+        fadeDelayTimerRef.current = window.setTimeout(beginRamp, safeDelay);
       } else {
         beginRamp();
       }
@@ -271,8 +312,9 @@ export function useYouTubePlayer(
     [applyEffectiveVolume, cancelFadeIn]
   );
 
-  // Subscribe once to radioEngine modulation updates
+  // Sync initial volume & modulation subscription with radioEngine
   useEffect(() => {
+    radioEngine.setVolume(userVolumeRef.current / 100);
     radioEngine.setCanModulateMusic(supportsVolumeRef.current);
     const unsub = radioEngine.subscribe((mod) => {
       modulationRef.current = mod;
@@ -295,7 +337,6 @@ export function useYouTubePlayer(
     const mount = mountRef.current;
     if (!mount) return;
 
-    // Fresh inner div so StrictMode cleanup never collides with iframe replacement
     mount.innerHTML = '';
     const slot = document.createElement('div');
     slot.style.width = '100%';
@@ -325,14 +366,32 @@ export function useYouTubePlayer(
               if (cancelled) return;
               playerRef.current = player;
 
-              // Cue the first playlist immediately (no autoplay with sound)
-              player.cuePlaylist({
-                listType: 'playlist',
-                list: playlistIdRef.current,
-                index: 0,
-              });
+              // Ensure unmuted & cued cleanly at startup
+              try {
+                if (userVolumeRef.current > 0) player.unMute();
+                player.setVolume(userVolumeRef.current);
+              } catch {
+                // Ignore
+              }
 
-              applyEffectiveVolume();
+              if (videoIdsRef.current && videoIdsRef.current.length > 0) {
+                player.cuePlaylist({
+                  playlist: videoIdsRef.current,
+                  index: 0,
+                  startSeconds: 0,
+                });
+              } else {
+                player.cuePlaylist({
+                  listType: 'playlist',
+                  list: playlistIdRef.current,
+                  index: 0,
+                });
+                try {
+                  player.setShuffle(true);
+                } catch {
+                  // Ignore
+                }
+              }
 
               setStatus((prev) => ({
                 ...prev,
@@ -342,7 +401,20 @@ export function useYouTubePlayer(
 
               if (pendingAutoPlayRef.current) {
                 pendingAutoPlayRef.current = false;
-                player.playVideo();
+                if (videoIdsRef.current && videoIdsRef.current.length > 0) {
+                  player.loadPlaylist({
+                    playlist: videoIdsRef.current,
+                    index: 0,
+                    startSeconds: 0,
+                  });
+                } else {
+                  player.loadPlaylist({
+                    listType: 'playlist',
+                    list: playlistIdRef.current,
+                    index: 0,
+                    startSeconds: 0,
+                  });
+                }
               }
             },
             onStateChange: (event) => {
@@ -350,14 +422,10 @@ export function useYouTubePlayer(
               const s = event.data;
 
               if (s === YT.PlayerState.PLAYING) {
-                consecutiveErrorsRef.current = 0;
-                isPlayingRef.current = true;
-                radioEngine.setPlaying(true);
-
                 const data = player.getVideoData?.() ?? {};
                 const vid = data.video_id ?? null;
 
-                // Ignore stale playing event if a station switch just started with the old video
+                // Ignore stale playing ping from the previous station while switching
                 if (
                   isSwitchingRef.current &&
                   lastSwitchVideoIdRef.current &&
@@ -367,18 +435,35 @@ export function useYouTubePlayer(
                 }
                 isSwitchingRef.current = false;
 
-                // On station switches, jump once into a random mid-song timestamp
-                // and fade in right after the static sweep finishes.
+                // On station switch: hop to a random track inside the new playlist once loaded
+                if (pendingRandomPickRef.current) {
+                  const list = player.getPlaylist?.();
+                  if (Array.isArray(list) && list.length > 1) {
+                    pendingRandomPickRef.current = false;
+                    const randomIdx = 1 + Math.floor(Math.random() * (list.length - 1));
+                    try {
+                      player.playVideoAt(randomIdx);
+                      return;
+                    } catch {
+                      // Fall through and play index 0 normally
+                    }
+                  } else {
+                    pendingRandomPickRef.current = false;
+                  }
+                }
+
+                consecutiveErrorsRef.current = 0;
+                isPlayingRef.current = true;
+                radioEngine.setPlaying(true);
+
+                // Jump into a random mid-song timestamp right after the static sweep
                 const dur = player.getDuration?.() || 0;
                 if (pendingRandomSeekRef.current && dur > 25) {
                   pendingRandomSeekRef.current = false;
-                  const minStart = dur * 0.12;
-                  const maxStart = Math.max(minStart + 1, Math.min(dur * 0.68, dur - 35));
-                  const targetSec = Math.floor(minStart + Math.random() * (maxStart - minStart));
                   try {
-                    player.seekTo(targetSec, true);
+                    player.seekTo(pickRandomMidPoint(dur), true);
                   } catch {
-                    // Ignore seek errors
+                    // Ignore
                   }
                 }
 
@@ -388,6 +473,7 @@ export function useYouTubePlayer(
                   fadeStartAtRef.current = 0;
                   startFadeIn(remainingStatic);
                 } else {
+                  fadeInMultiplierRef.current = 1;
                   applyEffectiveVolume();
                 }
 
@@ -412,6 +498,7 @@ export function useYouTubePlayer(
                 isPlayingRef.current = false;
                 radioEngine.setPlaying(false);
                 cancelFadeIn();
+                fadeInMultiplierRef.current = 1;
                 setStatus((prev) => ({
                   ...prev,
                   isPlaying: false,
@@ -419,7 +506,6 @@ export function useYouTubePlayer(
                 }));
               } else if (s === YT.PlayerState.ENDED) {
                 if (isSwitchingRef.current) return;
-                // Playlist advances automatically; only pause if it stops completely
                 isPlayingRef.current = false;
                 radioEngine.setPlaying(false);
                 setStatus((prev) => ({
@@ -429,28 +515,6 @@ export function useYouTubePlayer(
                 }));
               } else if (s === YT.PlayerState.CUED) {
                 const data = player.getVideoData?.() ?? {};
-                if (pendingRandomPickRef.current) {
-                  pendingRandomPickRef.current = false;
-                  if (playlistPollTimerRef.current !== null) {
-                    window.clearInterval(playlistPollTimerRef.current);
-                    playlistPollTimerRef.current = null;
-                  }
-                  const list = player.getPlaylist?.();
-                  const idx =
-                    Array.isArray(list) && list.length > 1
-                      ? Math.floor(Math.random() * list.length)
-                      : 0;
-                  try {
-                    player.playVideoAt(idx);
-                  } catch {
-                    try {
-                      player.playVideo();
-                    } catch {
-                      // Ignore
-                    }
-                  }
-                  return;
-                }
                 setStatus((prev) => ({
                   ...prev,
                   isBuffering: false,
@@ -458,32 +522,43 @@ export function useYouTubePlayer(
                   currentTitle: data.title || prev.currentTitle,
                   currentAuthor: data.author || prev.currentAuthor,
                 }));
+                if (hasTunedInRef.current && isSwitchingRef.current) {
+                  try {
+                    player.playVideo();
+                  } catch {
+                    // Ignore
+                  }
+                }
               }
             },
             onError: (event) => {
               if (cancelled) return;
-              // 2 = invalid param, 5 = HTML5 error, 100 = removed/private, 101/150 = embed disabled
               const code = event.data;
               if (![2, 5, 100, 101, 150].includes(code)) return;
+
+              // Never leave a switch guard stuck when the first video of a custom playlist fails
+              isSwitchingRef.current = false;
+              pendingRandomPickRef.current = false;
 
               consecutiveErrorsRef.current += 1;
               if (consecutiveErrorsRef.current >= MAX_CONSECUTIVE_SKIPS) {
                 isPlayingRef.current = false;
                 radioEngine.setPlaying(false);
+                fadeInMultiplierRef.current = 1;
                 setStatus((prev) => ({
                   ...prev,
                   isPlaying: false,
                   isBuffering: false,
                   statusNote: null,
                   errorMessage:
-                    'This station’s videos couldn’t be embedded right now. Try another station on the dial.',
+                    'This station’s tracks couldn’t play right now. Try another station.',
                 }));
                 return;
               }
 
               setStatus((prev) => ({
                 ...prev,
-                statusNote: 'Skipping an unavailable track…',
+                statusNote: 'Skipping unavailable track…',
               }));
 
               if (hasTunedInRef.current) {
@@ -493,7 +568,7 @@ export function useYouTubePlayer(
                   } catch {
                     // Ignore
                   }
-                }, 320);
+                }, 260);
               }
             },
           },
@@ -513,10 +588,6 @@ export function useYouTubePlayer(
         window.clearTimeout(switchTimerRef.current);
         switchTimerRef.current = null;
       }
-      if (playlistPollTimerRef.current !== null) {
-        window.clearInterval(playlistPollTimerRef.current);
-        playlistPollTimerRef.current = null;
-      }
       cancelFadeIn();
       try {
         playerRef.current?.destroy();
@@ -527,7 +598,7 @@ export function useYouTubePlayer(
     };
   }, [applyEffectiveVolume, cancelFadeIn, mountRef, startFadeIn]);
 
-  // Gentle progress & metadata poll while playing
+  // Gentle progress, metadata, and safety unmute/seek poll
   useEffect(() => {
     const id = window.setInterval(() => {
       const player = playerRef.current;
@@ -537,6 +608,27 @@ export function useYouTubePlayer(
         const data = player.getVideoData?.() ?? {};
         const ct = player.getCurrentTime?.() || 0;
         const dur = player.getDuration?.() || 0;
+
+        // Safety net: never leave music stuck at 0 volume if playing without an active fade
+        if (
+          isPlayingRef.current &&
+          fadeInMultiplierRef.current < 0.05 &&
+          fadeRafRef.current === null &&
+          fadeDelayTimerRef.current === null
+        ) {
+          fadeInMultiplierRef.current = 1;
+          applyEffectiveVolume();
+        }
+
+        // Fallback mid-song seek if duration wasn't ready on the first PLAYING tick
+        if (pendingRandomSeekRef.current && isPlayingRef.current && !isSwitchingRef.current && dur > 25) {
+          pendingRandomSeekRef.current = false;
+          try {
+            player.seekTo(pickRandomMidPoint(dur), true);
+          } catch {
+            // Ignore
+          }
+        }
 
         setStatus((prev) => {
           const vid = data.video_id || prev.currentVideoId;
@@ -566,12 +658,20 @@ export function useYouTubePlayer(
     }, 450);
 
     return () => window.clearInterval(id);
-  }, []);
+  }, [applyEffectiveVolume]);
 
   const tuneIn = useCallback(() => {
     hasTunedInRef.current = true;
     radioEngine.unlock();
+    radioEngine.setVolume(userVolumeRef.current / 100);
     radioEngine.setEnabled(radioEnabledRef.current);
+
+    // Play a short dial static burst right on initial Tune In before the song emerges
+    const sweepMs = radioEnabledRef.current
+      ? radioEngine.triggerStationSweep({ minSec: 0.95, maxSec: 1.3 })
+      : 0;
+    fadeStartAtRef.current =
+      sweepMs > 0 ? performance.now() + Math.min(950, sweepMs * 0.72) : 0;
 
     setStatus((prev) => ({
       ...prev,
@@ -583,12 +683,42 @@ export function useYouTubePlayer(
     const player = playerRef.current;
     if (player) {
       consecutiveErrorsRef.current = 0;
-      lastVideoIdRef.current = null; // triggers 3 s fade-in on first playing song
-      player.playVideo();
+      lastVideoIdRef.current = null;
+      if (supportsVolumeRef.current && radioEnabledRef.current && sweepMs > 0) {
+        cancelFadeIn();
+        fadeInMultiplierRef.current = 0;
+      } else {
+        fadeInMultiplierRef.current = 1;
+      }
+      try {
+        if (userVolumeRef.current > 0) player.unMute();
+        applyEffectiveVolume();
+        player.playVideo();
+      } catch {
+        // Fallback if cuePlaylist wasn't ready
+        try {
+          if (videoIdsRef.current && videoIdsRef.current.length > 0) {
+            player.loadPlaylist({
+              playlist: videoIdsRef.current,
+              index: 0,
+              startSeconds: 0,
+            });
+          } else {
+            player.loadPlaylist({
+              listType: 'playlist',
+              list: playlistIdRef.current,
+              index: 0,
+              startSeconds: 0,
+            });
+          }
+        } catch {
+          // Ignore
+        }
+      }
     } else {
       pendingAutoPlayRef.current = true;
     }
-  }, []);
+  }, [applyEffectiveVolume, cancelFadeIn]);
 
   const togglePlay = useCallback(() => {
     if (!hasTunedInRef.current) {
@@ -602,9 +732,11 @@ export function useYouTubePlayer(
       player.pauseVideo();
     } else {
       radioEngine.unlock();
+      fadeInMultiplierRef.current = 1;
+      applyEffectiveVolume();
       player.playVideo();
     }
-  }, [tuneIn]);
+  }, [applyEffectiveVolume, tuneIn]);
 
   const next = useCallback(() => {
     const player = playerRef.current;
@@ -643,6 +775,8 @@ export function useYouTubePlayer(
     (vol: number) => {
       const clamped = Math.max(0, Math.min(100, Math.round(vol)));
       userVolumeRef.current = clamped;
+      // Scale BOTH the YouTube player AND the Web Audio static/hiss/crackle/sweep layer
+      radioEngine.setVolume(clamped / 100);
       applyEffectiveVolume();
       setStatus((prev) => ({ ...prev, volume: clamped }));
     },
@@ -664,18 +798,21 @@ export function useYouTubePlayer(
   );
 
   const switchStation = useCallback(
-    (playlistId: string, options?: { randomEntry?: boolean }) => {
+    (
+      playlistId: string,
+      options?: { randomEntry?: boolean; videoIds?: string[] }
+    ) => {
       const randomEntry = options?.randomEntry ?? true;
+      const curatedIds =
+        options?.videoIds && options.videoIds.length > 0 ? options.videoIds : null;
+
       playlistIdRef.current = playlistId;
+      videoIdsRef.current = curatedIds;
       consecutiveErrorsRef.current = 0;
 
       if (switchTimerRef.current !== null) {
         window.clearTimeout(switchTimerRef.current);
         switchTimerRef.current = null;
-      }
-      if (playlistPollTimerRef.current !== null) {
-        window.clearInterval(playlistPollTimerRef.current);
-        playlistPollTimerRef.current = null;
       }
 
       const player = playerRef.current;
@@ -700,105 +837,73 @@ export function useYouTubePlayer(
 
       if (!player) return;
 
+      const startIdx =
+        curatedIds && randomEntry
+          ? Math.floor(Math.random() * curatedIds.length)
+          : 0;
+
       if (hasTunedInRef.current) {
         isSwitchingRef.current = true;
-        pendingRandomPickRef.current = randomEntry;
+        // For curated arrays we already pick a random startIdx directly — no double hop needed
+        pendingRandomPickRef.current = randomEntry && !curatedIds;
         pendingRandomSeekRef.current = randomEntry;
 
         radioEngine.unlock();
         const sweepMs = radioEngine.triggerStationSweep();
-        // Hold song muted under the initial static burst, then fade in cleanly
-        fadeStartAtRef.current = sweepMs > 0 ? performance.now() + sweepMs * 0.72 : 0;
+        fadeStartAtRef.current =
+          sweepMs > 0 ? performance.now() + Math.min(1000, sweepMs * 0.65) : 0;
+
         if (supportsVolumeRef.current && radioEnabledRef.current && sweepMs > 0) {
           cancelFadeIn();
           fadeInMultiplierRef.current = 0;
-          applyEffectiveVolume();
+        } else {
+          fadeInMultiplierRef.current = 1;
         }
 
-        // Clear the old queue pointer before loading the new playlist
+        // Call loadPlaylist synchronously inside the user-gesture handler so mobile/iOS
+        // browsers preserve playback permission instead of stalling in CUED state.
         try {
-          player.stopVideo();
-        } catch {
-          // Ignore
-        }
-
-        const targetId = playlistId;
-        switchTimerRef.current = window.setTimeout(() => {
-          switchTimerRef.current = null;
-          if (playlistIdRef.current !== targetId) return;
-          const p = playerRef.current;
-          if (!p) return;
-
-          if (randomEntry) {
-            try {
-              p.cuePlaylist({
-                listType: 'playlist',
-                list: targetId,
-                index: 0,
-              });
-            } catch {
-              isSwitchingRef.current = false;
-              pendingRandomPickRef.current = false;
-              pendingRandomSeekRef.current = false;
-              return;
-            }
-
-            // Fallback poll in case CUED fires early before getPlaylist() populates
-            let attempts = 0;
-            playlistPollTimerRef.current = window.setInterval(() => {
-              attempts += 1;
-              if (playlistIdRef.current !== targetId || !pendingRandomPickRef.current) {
-                if (playlistPollTimerRef.current !== null) {
-                  window.clearInterval(playlistPollTimerRef.current);
-                  playlistPollTimerRef.current = null;
-                }
-                return;
-              }
-              try {
-                const list = p.getPlaylist?.();
-                if ((Array.isArray(list) && list.length > 0) || attempts >= 10) {
-                  pendingRandomPickRef.current = false;
-                  if (playlistPollTimerRef.current !== null) {
-                    window.clearInterval(playlistPollTimerRef.current);
-                    playlistPollTimerRef.current = null;
-                  }
-                  const idx =
-                    Array.isArray(list) && list.length > 1
-                      ? Math.floor(Math.random() * list.length)
-                      : 0;
-                  p.playVideoAt(idx);
-                }
-              } catch {
-                if (attempts >= 10) {
-                  pendingRandomPickRef.current = false;
-                  isSwitchingRef.current = false;
-                  if (playlistPollTimerRef.current !== null) {
-                    window.clearInterval(playlistPollTimerRef.current);
-                    playlistPollTimerRef.current = null;
-                  }
-                }
-              }
-            }, 140);
+          if (userVolumeRef.current > 0) player.unMute();
+          applyEffectiveVolume();
+          if (curatedIds) {
+            player.loadPlaylist({
+              playlist: curatedIds,
+              index: startIdx,
+              startSeconds: 0,
+            });
           } else {
+            player.loadPlaylist({
+              listType: 'playlist',
+              list: playlistId,
+              index: 0,
+              startSeconds: 0,
+            });
             try {
-              p.loadPlaylist({
-                listType: 'playlist',
-                list: targetId,
-                index: 0,
-                startSeconds: 0,
-              });
+              player.setShuffle(true);
             } catch {
-              isSwitchingRef.current = false;
+              // Ignore
             }
           }
-        }, 220);
+        } catch {
+          isSwitchingRef.current = false;
+          pendingRandomPickRef.current = false;
+          pendingRandomSeekRef.current = false;
+        }
       } else {
         try {
-          player.cuePlaylist({
-            listType: 'playlist',
-            list: playlistId,
-            index: 0,
-          });
+          if (curatedIds) {
+            player.cuePlaylist({
+              playlist: curatedIds,
+              index: startIdx,
+              startSeconds: 0,
+            });
+          } else {
+            player.cuePlaylist({
+              listType: 'playlist',
+              list: playlistId,
+              index: 0,
+            });
+          }
         } catch {
           // Ignore
         }

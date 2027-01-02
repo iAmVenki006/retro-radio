@@ -1,14 +1,151 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { STATIONS, type Station } from './config/stations';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CUSTOM_STATION_FREQUENCY,
+  CUSTOM_STATION_ID,
+  CUSTOM_STATION_IMAGE,
+  RADIO_EDITIONS,
+  RADIO_LANGUAGE_ORDER,
+  shuffleArray,
+  type RadioLanguage,
+  type Station,
+} from './config/stations';
+import {
+  DESKTOP_SCENES,
+  MOBILE_SCENES,
+  PREVIEW_ROTATE_MS,
+} from './config/scenes';
 import { useYouTubePlayer } from './hooks/useYouTubePlayer';
-import { NightScenes, SCENES } from './components/NightScenes';
+import { EarphonesIntro } from './components/EarphonesIntro';
+import { HeroScenes } from './components/HeroScenes';
+import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { RadioPlayer } from './components/RadioPlayer';
 import { TuningDial } from './components/TuningDial';
 
+const CUSTOM_STORAGE_KEY = 'radiowala_custom_station_v1';
+const LAST_OPENING_SONG_KEY = 'radiowala_last_opening_vid_v1';
+
+interface SavedCustomStation {
+  label: string;
+  playlistId: string;
+}
+
+function loadSavedCustom(): SavedCustomStation | null {
+  try {
+    const raw = localStorage.getItem(CUSTOM_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedCustomStation>;
+    if (typeof parsed.playlistId === 'string' && parsed.playlistId.length >= 10) {
+      return {
+        label: typeof parsed.label === 'string' && parsed.label.trim() ? parsed.label.trim() : 'Your Mix',
+        playlistId: parsed.playlistId,
+      };
+    }
+  } catch {
+    // Ignore storage issues
+  }
+  return null;
+}
+
+function useIsPortrait(): boolean {
+  const query = '(orientation: portrait), (max-width: 767px)';
+  const [isPortrait, setIsPortrait] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia(query).matches : false
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia(query);
+    const onChange = (e: MediaQueryListEvent) => setIsPortrait(e.matches);
+    setIsPortrait(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  return isPortrait;
+}
+
 export function App() {
-  const [activeStation, setActiveStation] = useState<Station>(STATIONS[0]);
+  const [customStation, setCustomStation] = useState<SavedCustomStation | null>(loadSavedCustom);
   const [isDocked, setIsDocked] = useState(false);
-  const [manualSceneOffset, setManualSceneOffset] = useState<number | null>(null);
+  const [previewTick, setPreviewTick] = useState(0);
+  const [showIntro, setShowIntro] = useState(true);
+
+  const handleIntroDone = useCallback(() => {
+    setShowIntro(false);
+  }, []);
+
+  const isPortrait = useIsPortrait();
+  const activeSceneSet = isPortrait ? MOBILE_SCENES : DESKTOP_SCENES;
+
+  const [activeLanguage, setActiveLanguage] = useState<RadioLanguage>('hindi');
+
+  // Shuffle every edition's playlists once per session and open on Hindi's Pehla Nasha with a random song
+  const sessionInit = useMemo(() => {
+    let lastVid: string | null = null;
+    try {
+      lastVid = localStorage.getItem(LAST_OPENING_SONG_KEY);
+    } catch {
+      lastVid = null;
+    }
+
+    const editions = {} as Record<RadioLanguage, Station[]>;
+    for (const lang of RADIO_LANGUAGE_ORDER) {
+      const sourceStations = RADIO_EDITIONS[lang].stations;
+      editions[lang] = sourceStations.map((station, idx) => {
+        if (!station.playableVideoIds || station.playableVideoIds.length === 0) {
+          return station;
+        }
+        const shuffled = shuffleArray(station.playableVideoIds);
+        if (
+          lang === 'hindi' &&
+          idx === 0 &&
+          lastVid &&
+          shuffled.length > 1 &&
+          shuffled[0] === lastVid
+        ) {
+          const swapIdx = 1 + Math.floor(Math.random() * (shuffled.length - 1));
+          [shuffled[0], shuffled[swapIdx]] = [shuffled[swapIdx], shuffled[0]];
+        }
+        if (lang === 'hindi' && idx === 0) {
+          try {
+            localStorage.setItem(LAST_OPENING_SONG_KEY, shuffled[0]);
+          } catch {
+            // Ignore storage errors
+          }
+        }
+        return {
+          ...station,
+          playableVideoIds: shuffled,
+        };
+      });
+    }
+
+    return { editions, openingStation: editions.hindi[0] };
+  }, []);
+
+  const currentEdition = RADIO_EDITIONS[activeLanguage];
+  const sessionStations = sessionInit.editions[activeLanguage];
+  const [activeStationId, setActiveStationId] = useState<number>(sessionInit.openingStation.id);
+  const initialStationRef = useRef<Station>(sessionInit.openingStation);
+
+  // All tunable stations (5 shuffled preset playlists + custom playlist slot if loaded)
+  const allStations = useMemo<Station[]>(() => {
+    if (!customStation) return sessionStations;
+    return [
+      ...sessionStations,
+      {
+        id: CUSTOM_STATION_ID,
+        frequency: CUSTOM_STATION_FREQUENCY,
+        artist: customStation.label,
+        initials: customStation.label.slice(0, 2).toUpperCase(),
+        image: CUSTOM_STATION_IMAGE,
+        playlistId: customStation.playlistId,
+        isCustom: true,
+      },
+    ];
+  }, [customStation, sessionStations]);
+
+  const activeStation =
+    allStations.find((s) => s.id === activeStationId) ?? sessionStations[0];
 
   const heroRef = useRef<HTMLElement | null>(null);
   const youtubeMountRef = useRef<HTMLDivElement | null>(null);
@@ -24,27 +161,35 @@ export function App() {
     setRadioEffectsEnabled,
     switchStation,
   } = useYouTubePlayer(youtubeMountRef, {
-    initialPlaylistId: STATIONS[0].playlistId,
+    initialPlaylistId: initialStationRef.current.playlistId,
+    initialVideoIds: initialStationRef.current.playableVideoIds,
   });
 
-  // Reset manual scene override when a new track starts playing
+  // Temporary 30-second rotation across the hero paintings
   useEffect(() => {
-    setManualSceneOffset(null);
-  }, [status.currentVideoId]);
+    if (!PREVIEW_ROTATE_MS || activeSceneSet.length <= 1) return;
+    const id = window.setInterval(() => {
+      setPreviewTick((t) => (t + 1) % activeSceneSet.length);
+    }, PREVIEW_ROTATE_MS);
+    return () => window.clearInterval(id);
+  }, [activeSceneSet.length]);
 
-  // Automatically evolve the night scene as the song progresses
   const activeSceneIndex = useMemo(() => {
-    if (manualSceneOffset !== null) return manualSceneOffset;
+    const count = activeSceneSet.length;
+    if (count <= 1) return 0;
+
+    if (PREVIEW_ROTATE_MS) {
+      return previewTick % count;
+    }
+
     const { currentTime, duration } = status;
     if (duration <= 0) return 0;
-
-    // For long jukeboxes (> 10 min), gently cycle every 90 s so all scenes appear
     if (duration > 600) {
-      return Math.floor(currentTime / 90) % SCENES.length;
+      return Math.floor(currentTime / 65) % count;
     }
     const progress = Math.max(0, Math.min(0.9999, currentTime / duration));
-    return Math.floor(progress * SCENES.length);
-  }, [manualSceneOffset, status.currentTime, status.duration]);
+    return Math.floor(progress * count);
+  }, [activeSceneSet.length, previewTick, status.currentTime, status.duration]);
 
   // Smoothly dock the single persistent pill player when scrolling to Screen 2
   useEffect(() => {
@@ -64,27 +209,58 @@ export function App() {
 
   const handleSelectStation = (station: Station) => {
     if (station.id === activeStation.id) return;
-    setActiveStation(station);
-    switchStation(station.playlistId, { randomEntry: true });
+    setActiveStationId(station.id);
+    switchStation(station.playlistId, {
+      randomEntry: true,
+      videoIds: station.playableVideoIds,
+    });
   };
 
   const handlePrevStation = () => {
-    const idx = STATIONS.findIndex((s) => s.id === activeStation.id);
-    const nextIdx = (idx - 1 + STATIONS.length) % STATIONS.length;
-    handleSelectStation(STATIONS[nextIdx]);
+    const idx = allStations.findIndex((s) => s.id === activeStation.id);
+    const nextIdx = (idx - 1 + allStations.length) % allStations.length;
+    handleSelectStation(allStations[nextIdx]);
   };
 
   const handleNextStation = () => {
-    const idx = STATIONS.findIndex((s) => s.id === activeStation.id);
-    const nextIdx = (idx + 1) % STATIONS.length;
-    handleSelectStation(STATIONS[nextIdx]);
+    const idx = allStations.findIndex((s) => s.id === activeStation.id);
+    const nextIdx = (idx + 1) % allStations.length;
+    handleSelectStation(allStations[nextIdx]);
   };
 
   const handleRandomStation = () => {
-    const others = STATIONS.filter((s) => s.id !== activeStation.id);
+    const others = allStations.filter((s) => s.id !== activeStation.id);
     if (others.length === 0) return;
     const pick = others[Math.floor(Math.random() * others.length)];
     handleSelectStation(pick);
+  };
+
+  const handleSaveCustomPlaylist = (playlistId: string, label: string) => {
+    const saved: SavedCustomStation = {
+      playlistId,
+      label: label.trim() || 'Your Mix',
+    };
+    setCustomStation(saved);
+    try {
+      localStorage.setItem(CUSTOM_STORAGE_KEY, JSON.stringify(saved));
+    } catch {
+      // Ignore storage errors
+    }
+    setActiveStationId(CUSTOM_STATION_ID);
+    switchStation(playlistId, { randomEntry: true });
+  };
+
+  const handleSelectLanguage = (lang: RadioLanguage) => {
+    if (lang === activeLanguage) return;
+    setActiveLanguage(lang);
+    const nextStation = sessionInit.editions[lang][0];
+    if (nextStation) {
+      setActiveStationId(nextStation.id);
+      switchStation(nextStation.playlistId, {
+        randomEntry: true,
+        videoIds: nextStation.playableVideoIds,
+      });
+    }
   };
 
   const scrollToStations = () => {
@@ -97,31 +273,28 @@ export function App() {
         Skip to stations
       </a>
 
-      {/* Fixed cross-fading nocturnal silhouette scenes */}
-      <NightScenes
-        activeSceneIndex={activeSceneIndex}
+      {/* Opening "Use earphones" screen (<= 3.6s, tap to skip) */}
+      {showIntro && <EarphonesIntro onDone={handleIntroDone} />}
+
+      {/* Top-right liquid-glass language switcher */}
+      <LanguageSwitcher
+        activeLanguage={activeLanguage}
+        onSelectLanguage={handleSelectLanguage}
+      />
+
+      {/* Full-bleed cross-fading hero paintings (no buttons or dots) */}
+      <HeroScenes
+        scenes={activeSceneSet}
+        activeIndex={activeSceneIndex}
         isPlaying={status.isPlaying}
       />
 
-      {/* Screen 1: Full-screen quiet night scene */}
-      <header ref={heroRef} className="hero-screen" aria-label="RadioWala">
-        <div className="hero-top">
-          <span className="wordmark">RadioWala</span>
-
-          {/* Quiet 4-dot scene switcher (scenes also change automatically with song progress) */}
-          <div className="scene-dots" role="group" aria-label="Background scene">
-            {SCENES.map((scene, idx) => (
-              <button
-                key={scene.id}
-                type="button"
-                className={`scene-dot ${idx === activeSceneIndex ? 'is-active' : ''}`}
-                onClick={() => setManualSceneOffset(idx)}
-                title={scene.label}
-                aria-label={`Show scene: ${scene.label}`}
-                aria-pressed={idx === activeSceneIndex}
-              />
-            ))}
-          </div>
+      {/* Screen 1: Opening full-bleed scene with bold centered wordmark */}
+      <header ref={heroRef} className="hero-screen" aria-label={currentEdition.heroTitle}>
+        <div className="hero-center">
+          <h1 className="hero-hindi-title" lang={currentEdition.langCode}>
+            {currentEdition.heroTitle}
+          </h1>
         </div>
 
         <button
@@ -135,17 +308,24 @@ export function App() {
         </button>
       </header>
 
-      {/* Screen 2: Minimal tuning rail & clean editorial artist list */}
+      {/* Screen 2: Subtle retro radio console & 6 circular stations (5 artists + custom) */}
       <main>
         <TuningDial
-          stations={STATIONS}
+          stations={allStations}
           activeStationId={activeStation.id}
+          hasCustomStation={Boolean(customStation)}
+          customLabel={customStation?.label ?? ''}
+          customPlaylistId={customStation?.playlistId ?? ''}
+          volume={status.volume}
+          supportsVolumeControl={status.supportsVolumeControl}
           isPlaying={status.isPlaying}
           isSweeping={status.isSweeping}
           onSelectStation={handleSelectStation}
           onPrevStation={handlePrevStation}
           onNextStation={handleNextStation}
           onRandomStation={handleRandomStation}
+          onVolumeChange={setVolume}
+          onSaveCustomPlaylist={handleSaveCustomPlaylist}
         />
       </main>
 

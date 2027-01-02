@@ -159,35 +159,33 @@ export const RadioPlayer: React.FC<RadioPlayerProps> = ({
 
             <span className="pill-divider" aria-hidden="true" />
 
-            {/* Compact volume slider (hidden cleanly on iOS where OS buttons govern volume) */}
-            {status.supportsVolumeControl && (
-              <label className="pill-volume" aria-label="Volume">
-                <svg
-                  viewBox="0 0 24 24"
-                  width="14"
-                  height="14"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.7"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M11 5L6 9H3v6h3l5 4V5z" />
-                  {status.volume > 0 && <path d="M15.5 8.5a5 5 0 010 7" />}
-                </svg>
-                <input
-                  type="range"
-                  className="pill-range"
-                  min={0}
-                  max={100}
-                  step={1}
-                  value={status.volume}
-                  onChange={(e) => onVolumeChange(Number(e.target.value))}
-                  style={{ '--fill': `${status.volume}%` } as React.CSSProperties}
-                />
-              </label>
-            )}
+            {/* Volume slider shown on both desktop and mobile (synced 1:1 with the VOLUME knob) */}
+            <label className="pill-volume" aria-label="Volume">
+              <svg
+                viewBox="0 0 24 24"
+                width="14"
+                height="14"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.7"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M11 5L6 9H3v6h3l5 4V5z" />
+                {status.volume > 0 && <path d="M15.5 8.5a5 5 0 010 7" />}
+              </svg>
+              <input
+                type="range"
+                className="pill-range"
+                min={0}
+                max={100}
+                step={1}
+                value={status.volume}
+                onChange={(e) => onVolumeChange(Number(e.target.value))}
+                style={{ '--fill': `${status.volume}%` } as React.CSSProperties}
+              />
+            </label>
 
             {/* Minimal Radio Effect toggle */}
             <button
@@ -217,6 +215,17 @@ export const RadioPlayer: React.FC<RadioPlayerProps> = ({
             <div className="pill-progress-fill" style={{ width: `${progress}%` }} />
           </div>
         </section>
+
+        <p className="player-credit">
+          Made with ❤️ by{' '}
+          <a
+            href="https://www.linkedin.com/in/venkateshkambhayatughar/"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Venki
+          </a>
+        </p>
       </div>
     </>
   );

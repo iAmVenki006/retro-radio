@@ -43,6 +43,7 @@ export class RadioEngine {
   private enabled = true;
   private isPlaying = false;
   private canModulateMusic = true;
+  private userVolume = 0.78;
 
   private listeners = new Set<ModulationListener>();
   private modulation: ModulationState = {
@@ -165,21 +166,91 @@ export class RadioEngine {
     this.syncRunningState();
   }
 
+  /** Scales all radio ambience (hiss, crackle, pops, static bursts, sweeps) with user volume. */
+  setVolume(normalized: number): void {
+    const clamped = Math.max(0, Math.min(1, normalized));
+    this.userVolume = clamped;
+    this.syncRunningState();
+  }
+
   /**
-   * Short manual dial sweep when the visitor switches stations.
+   * Short manual dial sweep when the visitor tunes in or switches stations.
    * Does NOT restart the continuous hiss/crackle layer.
-   * Returns the sweep duration in ms so the player can fade in the new track right after.
+   * Returns the sweep duration in ms so the player can fade in the track right after.
    */
-  triggerStationSweep(): number {
-    const durationSec = rand(1.15, 1.55);
-    if (!this.initialized || !this.enabled || !this.isPlaying) {
+  triggerStationSweep(options?: { minSec?: number; maxSec?: number }): number {
+    const minSec = options?.minSec ?? 1.15;
+    const maxSec = options?.maxSec ?? 1.55;
+    const durationSec = rand(minSec, maxSec);
+    if (!this.initialized || !this.enabled || this.userVolume <= 0) {
       return 0;
+    }
+    if (!this.isPlaying) {
+      this.setPlaying(true);
     }
     if (this.ctx && this.ctx.state === 'suspended') {
       void this.ctx.resume();
     }
     this.playDialSweep(durationSec);
     return Math.round(durationSec * 1000);
+  }
+
+  /**
+   * Crisp two-part mechanical bakelite "tic-tic" for rotary knobs & hardware keys.
+   * Deliberately bypasses userVolume so the dial stays tactile even at low volume.
+   */
+  playKnobTick(kind: 'soft' | 'detent' | 'power' = 'soft'): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume();
+    }
+
+    const now = ctx.currentTime;
+    const isPower = kind === 'power';
+    const isDetent = kind === 'detent';
+
+    // 1) Crisp high mechanical snap ("tic")
+    const snapDur = isPower ? 0.016 : isDetent ? 0.011 : 0.007;
+    const snapLen = Math.max(16, Math.floor(ctx.sampleRate * snapDur));
+    const snapBuf = ctx.createBuffer(1, snapLen, ctx.sampleRate);
+    const snapData = snapBuf.getChannelData(0);
+    for (let i = 0; i < snapLen; i++) {
+      const env = Math.exp((-i / snapLen) * 5.8);
+      snapData[i] = (Math.random() * 2 - 1) * env;
+    }
+
+    const snapSrc = ctx.createBufferSource();
+    snapSrc.buffer = snapBuf;
+
+    const snapFilter = ctx.createBiquadFilter();
+    snapFilter.type = 'bandpass';
+    snapFilter.frequency.value = isPower ? 1850 : isDetent ? 2600 : 3200;
+    snapFilter.Q.value = isPower ? 1.8 : 2.2;
+
+    const snapGain = ctx.createGain();
+    snapGain.gain.setValueAtTime(isPower ? 0.34 : isDetent ? 0.24 : 0.16, now);
+
+    snapSrc.connect(snapFilter);
+    snapFilter.connect(snapGain);
+    snapGain.connect(ctx.destination);
+    snapSrc.start(now);
+
+    // 2) Short muted bakelite body thud (gives the "tic" physical weight)
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    const startHz = isPower ? 280 : isDetent ? 420 : 540;
+    osc.frequency.setValueAtTime(startHz, now);
+    osc.frequency.exponentialRampToValueAtTime(110, now + (isPower ? 0.032 : 0.016));
+
+    const bodyGain = ctx.createGain();
+    bodyGain.gain.setValueAtTime(isPower ? 0.22 : isDetent ? 0.13 : 0.075, now);
+    bodyGain.gain.exponentialRampToValueAtTime(0.0001, now + (isPower ? 0.036 : 0.018));
+
+    osc.connect(bodyGain);
+    bodyGain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + (isPower ? 0.04 : 0.022));
   }
 
   dispose(): void {
@@ -197,7 +268,7 @@ export class RadioEngine {
   }
 
   private syncRunningState(): void {
-    const active = this.initialized && this.enabled && this.isPlaying;
+    const active = this.initialized && this.enabled && this.isPlaying && this.userVolume > 0;
     const ctx = this.ctx;
     const masterGain = this.masterGain;
 
@@ -210,7 +281,9 @@ export class RadioEngine {
         if (ctx.state === 'suspended') {
           void ctx.resume();
         }
-        masterGain.gain.linearRampToValueAtTime(1.0, now + 0.2);
+        // Perceptual taper so mid-dial genuinely feels half as loud as full
+        const tapered = Math.pow(this.userVolume, 1.5);
+        masterGain.gain.linearRampToValueAtTime(tapered, now + 0.06);
       } else {
         masterGain.gain.linearRampToValueAtTime(0, now + 0.09);
       }
@@ -337,24 +410,24 @@ export class RadioEngine {
     return buffer;
   }
 
-  /** Tiny noise clicks: ~10/sec, amplitude 0.012–0.08 */
+  /** Tiny noise clicks: ~10/sec, amplitude boosted +30% (0.0156–0.104) */
   private scheduleNextClick(): void {
     const delayMs = randExp(100, 18, 420);
     this.clickTimer = window.setTimeout(() => {
       this.clickTimer = null;
       if (!this.isActive()) return;
-      this.playImpulse(rand(0.012, 0.08), rand(0.0004, 0.0022), rand(1300, 4200));
+      this.playImpulse(rand(0.0156, 0.104), rand(0.0004, 0.0022), rand(1300, 4200));
       this.scheduleNextClick();
     }, delayMs);
   }
 
-  /** Larger crackle pops: ~0.6/sec, amplitude 0.08–0.2 */
+  /** Larger crackle pops: ~0.6/sec, amplitude boosted +30% (0.104–0.26) */
   private scheduleNextPop(): void {
     const delayMs = randExp(1660, 260, 6200);
     this.popTimer = window.setTimeout(() => {
       this.popTimer = null;
       if (!this.isActive()) return;
-      this.playImpulse(rand(0.08, 0.2), rand(0.0014, 0.0046), rand(550, 2600));
+      this.playImpulse(rand(0.104, 0.26), rand(0.0014, 0.0046), rand(550, 2600));
       this.scheduleNextPop();
     }, delayMs);
   }
@@ -446,12 +519,12 @@ export class RadioEngine {
 
     src.start(now, offset, durationSec + 0.02);
 
-    // Add 1–3 tiny crackle pops tucked inside the static burst
+    // Add 1–3 tiny crackle pops tucked inside the static burst (+30% louder)
     const extraPops = Math.floor(rand(1, 4));
     for (let i = 0; i < extraPops; i++) {
       window.setTimeout(() => {
         if (!this.isActive()) return;
-        this.playImpulse(rand(0.04, 0.14), rand(0.001, 0.003), rand(900, 3400));
+        this.playImpulse(rand(0.052, 0.182), rand(0.001, 0.003), rand(900, 3400));
       }, rand(0, durationSec * 850));
     }
   }
