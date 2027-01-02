@@ -11,6 +11,7 @@ interface YTPlayer {
   playVideoAt: (index: number) => void;
   seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
   setShuffle: (shufflePlaylist: boolean) => void;
+  setLoop: (loopPlaylists: boolean) => void;
   setVolume: (volume: number) => void;
   getVolume: () => number;
   mute: () => void;
@@ -392,6 +393,11 @@ export function useYouTubePlayer(
                   // Ignore
                 }
               }
+              try {
+                player.setLoop(true);
+              } catch {
+                // Ignore
+              }
 
               setStatus((prev) => ({
                 ...prev,
@@ -506,6 +512,23 @@ export function useYouTubePlayer(
                 }));
               } else if (s === YT.PlayerState.ENDED) {
                 if (isSwitchingRef.current) return;
+                if (hasTunedInRef.current) {
+                  try {
+                    const list = player.getPlaylist?.();
+                    const idx = player.getPlaylistIndex?.();
+                    if (
+                      Array.isArray(list) &&
+                      list.length > 0 &&
+                      typeof idx === 'number' &&
+                      idx >= list.length - 1
+                    ) {
+                      player.playVideoAt(0);
+                      return;
+                    }
+                  } catch {
+                    // Fall through
+                  }
+                }
                 isPlayingRef.current = false;
                 radioEngine.setPlaying(false);
                 setStatus((prev) => ({
@@ -748,6 +771,21 @@ export function useYouTubePlayer(
       radioEngine.unlock();
       setStatus((prev) => ({ ...prev, hasTunedIn: true }));
     }
+    try {
+      const list = player.getPlaylist?.();
+      const idx = player.getPlaylistIndex?.();
+      if (
+        Array.isArray(list) &&
+        list.length > 0 &&
+        typeof idx === 'number' &&
+        idx >= list.length - 1
+      ) {
+        player.playVideoAt(0);
+        return;
+      }
+    } catch {
+      // Fall through to nextVideo
+    }
     player.nextVideo();
   }, []);
 
@@ -760,6 +798,21 @@ export function useYouTubePlayer(
       hasTunedInRef.current = true;
       radioEngine.unlock();
       setStatus((prev) => ({ ...prev, hasTunedIn: true }));
+    }
+    try {
+      const list = player.getPlaylist?.();
+      const idx = player.getPlaylistIndex?.();
+      if (
+        Array.isArray(list) &&
+        list.length > 0 &&
+        typeof idx === 'number' &&
+        idx <= 0
+      ) {
+        player.playVideoAt(list.length - 1);
+        return;
+      }
+    } catch {
+      // Fall through to previousVideo
     }
     player.previousVideo();
   }, []);
@@ -883,6 +936,11 @@ export function useYouTubePlayer(
             } catch {
               // Ignore
             }
+          }
+          try {
+            player.setLoop(true);
+          } catch {
+            // Ignore
           }
         } catch {
           isSwitchingRef.current = false;
